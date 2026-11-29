@@ -505,9 +505,11 @@ All four raise an error during CUDA graph capture.
 `torch.cuda.green_contexts` provides thin wrappers around the CUDA Green Context APIs
 to enable more general carveout of SM resources for CUDA kernels.
 
-These APIs require the `cuda.bindings` package and can be used in PyTorch with
-CUDA versions greater than or equal to 12.8. Workqueue configuration requires
-CUDA 13.1 or newer.
+These APIs require CUDA driver and `cuda.bindings` 12.8 or newer. SM splitting
+and workqueue configuration require driver and bindings 13.1+; locality domains
+require 13.4+. Selecting supplemental locality-domain SMs with
+`include_supplemental_sms=True` requires driver and bindings 13.5+. These are
+runtime requirements, not a requirement to rebuild PyTorch with that toolkit.
 
 Install instructions for `cuda.bindings` can be found here:
 https://nvidia.github.io/cuda-python/
@@ -579,7 +581,9 @@ calls do not guarantee disjoint SMs. A context's `sm_partition` property returns
 a resource that can be subdivided and keeps its originating context alive.
 
 Locality domains describe hardware topology. With CUDA driver and bindings
-13.4+, add locality constraints when splitting a resource:
+13.4+, add locality constraints when splitting a resource. Opting in to
+supplemental SMs with `include_supplemental_sms` requires driver and bindings
+13.5+, as described below:
 
 ```python
 from torch.cuda.green_contexts import get_num_locality_domains
@@ -593,11 +597,33 @@ contexts = GreenContext.split(
 ```
 
 Here, the default zero SM count is broadcast to each locality domain and discovers
-its available SMs. Some device SMs may be outside all locality domains and remain
-unassigned. A domain can contain
-multiple partitions; its ID can also constrain subdivision through an existing
-context's queried SM resource, as shown above. Use `None` for a group with no
-locality constraint. Workqueue settings can be combined with either kind of split.
+its nominal SM allocation. Supplemental SMs can belong to a locality domain but
+are not selected by this default, so they may remain in the remainder.
+
+With CUDA driver and `cuda.bindings` 13.5+, opt in to domain-owned supplemental
+SMs with `include_supplemental_sms=True`:
+
+```python
+contexts = GreenContext.split(
+    coscheduled_sm_count=2,
+    locality_domain_ids=tuple(range(n)),
+    include_supplemental_sms=True,
+    device_id=0,
+)
+```
+
+This option also accepts a per-group boolean sequence. Domain allocations can
+become uneven because domains can have different numbers of supplemental SMs.
+Positive `num_sms` requests and co-scheduling constraints still apply, and the
+option does not select SMs outside the requested domain without `backfill`.
+SMs that cannot satisfy these constraints or have no locality-domain attribution
+may still remain unassigned. Use `SMPartition.split` to retain that remainder;
+`GreenContext.split` only returns the requested contexts.
+
+A domain can contain multiple partitions; its ID can also constrain subdivision
+through an existing context's queried SM resource, as shown above. Use `None`
+for a group with no locality constraint. Workqueue settings can be combined with
+either kind of split.
 
 `backfill=True` permits CUDA to fill a group with SMs outside its co-scheduling
 or locality constraints. It preserves the separation between sibling partitions.
@@ -605,10 +631,17 @@ The `locality_domain_id` property on partitions and contexts reads CUDA's
 reported metadata and returns `None` if CUDA does not specify a domain.
 
 `get_num_locality_domains` returns `1` when the required software is unavailable.
-With CUDA driver and bindings 13.4+, it queries CUDA directly; invalid devices and
-failed queries raise. Supplying an explicit device index initializes only the
-driver, without initializing PyTorch CUDA state or creating a primary context.
-Driver initialization can still prevent CUDA use in subsequently forked children.
+`get_num_sms_per_locality_domain` returns CUDA's nominal SM count per domain,
+excluding supplemental SMs; it requires driver and `cuda.bindings` 13.4+ and
+raises rather than inferring an SM count when the software is unavailable.
+Individual partitions selected with `include_supplemental_sms=True` can exceed
+that nominal count.
+
+With CUDA driver and bindings 13.4+, both getters query CUDA directly; invalid
+devices and failed queries raise. Supplying an explicit device index initializes
+only the driver, without initializing PyTorch CUDA state or creating a primary
+context. Driver initialization can still prevent CUDA use in subsequently
+forked children.
 
 `is_localization_supported` returns false for unsupported software or devices
 with at most one domain. Before driver initialization, it attempts a best-effort
@@ -716,6 +749,7 @@ Keep the contexts, pools, and tensors alive until their GPU work completes.
     GreenContext
     SMPartition
     get_num_locality_domains
+    get_num_sms_per_locality_domain
     is_localization_supported
 ```
 
