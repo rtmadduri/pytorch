@@ -1,6 +1,7 @@
 """Pack the collected tests into shards that take equally long, from the times main
 recorded. A shard runs a few test files at a time, each in a lane of its own, and
-the tests marked serial with none beside them."""
+the tests marked serial with none beside them. How long a shard takes follows how
+far its run is when it is planned, and the queue for the machines that run it."""
 
 from __future__ import annotations
 
@@ -8,14 +9,30 @@ import gzip
 import heapq
 import json
 import math
+import os
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
     import argparse
+
+# The jobs that wait for a machine: torchci's query queued_jobs_aggregate, which counts
+# a job while its state is `queued`. Not queued_jobs_by_label, of HUD's metrics page:
+# for the machines that start a job in a container it also counts jobs that run.
+QUEUES = "https://hud.pytorch.org/api/clickhouse/queued_jobs_aggregate?parameters="
+# Of the organization, of the last day, and also the jobs that only just wait.
+ASKED = {"queuedThresholdMinutes": 0, "maxAgeDays": 1, "orgs": ["pytorch"], "repo": ""}
+# Allowed for when shards are sized to end by a time: the seconds a job takes to get
+# to its first test, and how much longer than planned the slowest shard takes.
+SETUP, OVER = 300, 1.15
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -24,6 +41,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     times = "seconds per test on main where the shards run: a file of tools/tci/times"
     parser.add_argument("--times", required=True, help=times)
     parser.add_argument("--target", type=float, default=1200, help="seconds per shard")
+    queue = (
+        "type of machine that runs the shards: they are then sized to end by --goal, "
+        "no shorter than the queue for such a machine allows, from half of --target to "
+        "one and a half times it; --target where the queue or the run cannot be read"
+    )
+    parser.add_argument("--queue", metavar="MACHINE", help=queue)
+    goal = "seconds after the start of the run by which the shards of --queue end"
+    parser.add_argument("--goal", type=float, default=2700, help=goal)
     # 3 as on main, whose times were recorded with that many (NUM_PROCS).
     at_once = "test files that a shard runs at a time"
     parser.add_argument("--at-once", type=int, default=3, help=at_once)
@@ -40,6 +65,42 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def minutes(seconds: float) -> str:
     return f"{int(seconds // 60)}m {int(seconds % 60):02d}s"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A token goes to the host it is for and no further: an answer that points to
+    another address is an error."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def read(url: str, headers: dict[str, str]) -> Any:
+    """What `url` answers, as JSON, to a request with `headers`."""
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as answer:
+        return json.load(answer)
+
+
+def longest_wait(machine: str) -> float:
+    """Seconds that the job longest in the queue for a `machine` has waited: 0 where
+    none is queued."""
+    token = os.environ.get("HUD_API_TOKEN")
+    url = QUEUES + urllib.parse.quote(json.dumps(ASKED | {"runnerLabels": [machine]}))
+    rows = read(url, {"x-hud-internal-bot": token} if token else {})
+    waits = [r["max_queue_time_minutes"] for r in rows if r["runner_label"] == machine]
+    return 60.0 * max(waits, default=0)
+
+
+def since_start() -> float:
+    """Seconds since the run of the workflow that this job is part of started."""
+    names = ("GITHUB_API_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID")
+    api, repository, run = (os.environ[name] for name in names)
+    token = os.environ.get("GITHUB_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    started = read(f"{api}/repos/{repository}/actions/runs/{run}", headers)
+    started = datetime.fromisoformat(started["run_started_at"])
+    return time.time() - started.timestamp()
 
 
 def mean_seconds(classes: list[dict[str, Any]], default: float) -> float:
@@ -208,10 +269,30 @@ def run(args: argparse.Namespace) -> None:
             kept = {t: seconds[t] + each for t in r["tests"] if (t in marked) == serial}
             if kept:
                 tests[file] = (load, kept)
-    shards = pack(beside, alone, args.target, args.at_once, args.max_shards)
+    # A run ends with the last of its environments, and the others gain nothing by
+    # ending sooner: a shard is as long as lets its job end by the goal, counted from
+    # the start of the run, after the job's way to its tests. So an environment has
+    # the fewest shards that end it in time. Where jobs wait for the machines, every
+    # shard more makes all of them wait longer: the wait makes no shard shorter, and
+    # a shard is then no shorter than the root of the usual length times the longest
+    # wait. From half of the usual length to one and a half times it.
+    target, queue = args.target, ""
+    if args.queue:
+        try:
+            wait, late = longest_wait(args.queue), since_start()
+            left = (args.goal - late - SETUP) / OVER
+            target = min(max(left, math.sqrt(target * wait), target / 2), target * 1.5)
+            queue = f"the longest wait is {minutes(wait)}" if wait else "no job waits"
+            queue += f", {minutes(late)} since the run started"
+        except urllib.error.HTTPError as error:
+            queue = f"no answer (HTTP {error.code})"
+        except Exception as error:  # whatever it is: the usual length
+            # Its kind, not its text: an error about a header has the token in it.
+            queue = f"no answer ({type(error).__name__})"
+    shards = pack(beside, alone, target, args.at_once, args.max_shards)
     # The files marked subprocess: `run` launches them with --subprocess.
     apart = [file for file, r in results.items() if r.get("subprocess")]
-    plan = {"times": source, "subprocess": apart, "shards": shards}
+    plan = {"times": source, "subprocess": apart, "shards": shards, "target": target}
     # The -m expression the tests were listed with: `run` gives it to every file.
     plan["markers"] = collected["markers"]
     Path(args.output).write_text(json.dumps(plan))
@@ -239,6 +320,8 @@ def run(args: argparse.Namespace) -> None:
     folders = Counter(file.split("/")[0] if "/" in file else "." for file in unknown)
     if folders:
         print("  by folder: " + ", ".join(f"{d} {n}" for d, n in folders.most_common()))
+    if args.queue:
+        print(f"queue for {args.queue}: {queue}: shards of {minutes(target)}")
     parts = [part for shard in shards for part in (shard["alone"], *shard["lanes"])]
     cut = Counter(file for part in parts for file, tests in part.items() if tests)
     seconds = [shard["seconds"] for shard in shards]

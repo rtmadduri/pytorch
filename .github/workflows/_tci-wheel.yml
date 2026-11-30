@@ -69,13 +69,12 @@ jobs:
       # under that job's key.
       - if: fromJSON(inputs.build).os == 'macos'
         env:
-          PYTHON: ${{ fromJSON(inputs.build).python }}
+          PYTHON: ${{ fromJSON(inputs.build).python_version }}
         run: |
-          minor=$(cut -d. -f1,2 <<< "$PYTHON")
           brew update
-          brew install "python@$minor"
+          brew install "python@$PYTHON"
           VENV_PATH=$(mktemp -d "$RUNNER_TEMP/venv-XXXXXX")
-          "$(brew --prefix)/bin/python$minor" -m venv "$VENV_PATH"
+          "$(brew --prefix)/bin/python$PYTHON" -m venv "$VENV_PATH"
           "$VENV_PATH/bin/python" -m pip install -r .ci/docker/requirements-ci.txt
           echo "VENV_PATH=$VENV_PATH" >> "$GITHUB_ENV"
           if [ "$(/usr/local/bin/sccache --version 2>/dev/null)" != "sccache 0.4.1" ]; then
@@ -196,3 +195,4 @@ jobs:
     with:
       build: ${{ inputs.build }}
       environment: ${{ toJSON(matrix) }}
+    secrets: inherit

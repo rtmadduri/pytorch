@@ -39,6 +39,10 @@ jobs:
           # +==============================================================================+
           - os: linux
             cpu_architecture: x86_64
+            # The Python of the image, or of the machine where there is none: part of
+            # the names of the build's jobs and of its wheel, and `shard` checks it
+            # against the machine.
+            python_version: "3.11"
             # With CUDA: the tests of the CPU run against the same wheel. The tag ends
             # in the hash of .ci/docker: git rev-parse HEAD:.ci/docker
             image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11-b49920099bc234f0197919581fdcdff8bcb37863
@@ -106,9 +110,7 @@ jobs:
           - os: linux
             cpu_architecture: x86_64
             # The wheel for Python 3.13, without CUDA: main's build for the dynamo jobs of
-            # a pull request, in the only image with that Python. The version is part of
-            # the names of its jobs and of its wheel, and `shard` checks it against the
-            # machine.
+            # a pull request, in the only image with that Python.
             python_version: "3.13"
             image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-py3.13-clang21-b49920099bc234f0197919581fdcdff8bcb37863
             builder: mt-l-x86iavx512-48-384
@@ -141,6 +143,7 @@ jobs:
             cpu_architecture: x86_64
             # The wheel for AMD's GPUs: part of the names of its jobs and of its wheel.
             accelerator: rocm
+            python_version: "3.11"
             image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-noble-rocm-n-py3.11-b49920099bc234f0197919581fdcdff8bcb37863
             builder: mt-l-x86iavx512-48-384
             # What .ci/pytorch/build.sh sets for this build on main (trunk.yml: for the
@@ -160,9 +163,6 @@ jobs:
                 docker: ghcr.io/pytorch/ci-image:pytorch-linux-noble-rocm-n-py3.11-b49920099bc234f0197919581fdcdff8bcb37863
                 collector: linux.rocm.gpu.mi350.dpx.1
                 tester: linux.rocm.gpu.mi350.dpx.1
-                # Minutes a shard's job may take (30 where the entry has none). A job
-                # here pulls the image first, which takes main's jobs 3 to 4 minutes.
-                shard_timeout_minutes: 35
                 # Test files a shard runs at a time (3 where the entry has none). One, as
                 # on main: there a process has the GPU to itself.
                 at_once: 1
@@ -184,7 +184,6 @@ jobs:
                 docker: ghcr.io/pytorch/ci-image:pytorch-linux-noble-rocm-n-py3.11-b49920099bc234f0197919581fdcdff8bcb37863
                 collector: linux.rocm.gpu.mi350.dpx.2
                 tester: linux.rocm.gpu.mi350.dpx.2
-                shard_timeout_minutes: 35
                 markers: multigpu
                 # As above with every GPU.
                 variables: >-
@@ -196,10 +195,10 @@ jobs:
                   TORCHINDUCTOR_COMPILE_THREADS=16
           - os: macos
             cpu_architecture: aarch64
-            # No image: the build and the tests run on the machine, with the Python
-            # that main's jobs set up there (trunk.yml: "to match the one pre-installed
-            # in the m1 runners").
-            python: 3.12.7
+            # No image: the build and the tests run on the machine, with Homebrew's
+            # Python of the version that main's jobs set up there (trunk.yml: 3.12.7,
+            # "to match the one pre-installed in the m1 runners").
+            python_version: "3.12"
             builder: macos-m1-stable
             # What .ci/pytorch/macos-build.sh sets for this build on main, under the key
             # of main's builds there in the compiler cache (the name of their workflow).
@@ -246,6 +245,8 @@ jobs:
                 markers: not distributed and not onnx
           - os: windows
             cpu_architecture: x86_64
+            # The Python that main's action sets up there (.github/actions/setup-win).
+            python_version: "3.11"
             # No image either. A job there has a system disk that was just restored from
             # the image of its machines, on a new machine and on a kept one: nothing of an
             # earlier job is on it, and a job cleans nothing up.
@@ -274,9 +275,6 @@ jobs:
                 # time as there are CPUs.
                 collector: windows.12xlarge
                 tester: windows.4xlarge.nonephemeral
-                # A job here sets Python up and installs the packages below before its
-                # first test, on a disk that is slow at first.
-                shard_timeout_minutes: 45
                 # What main's test jobs there install into the Python they set up.
                 test_packages: -r .ci/docker/requirements-ci.txt
                 # As main's jobs on Windows, whose runner leaves out the same two
@@ -294,6 +292,7 @@ jobs:
           # at a time.
           - os: linux
             cpu_architecture: x86_64
+            python_version: "3.11"
             # Without CUDA, and without a header for each operator (ATen/ops is not
             # generated). pull.yml: `linux-jammy-py3.11-gcc11-no-ops`.
             variant: cpu-no-ops
@@ -308,6 +307,7 @@ jobs:
               USE_PER_OPERATOR_HEADERS=0
           - os: linux
             cpu_architecture: x86_64
+            python_version: "3.11"
             # Without CUDA, in debug mode. trunk.yml:
             # `linux-jammy-py3.11-gcc11-full-debug-build-only`.
             variant: cpu-debug
@@ -322,6 +322,7 @@ jobs:
               CMAKE_BUILD_TYPE=Debug
           - os: linux
             cpu_architecture: x86_64
+            python_version: "3.11"
             # With CUDA as the first wheel above, without a header for each operator.
             # trunk.yml: `linux-jammy-cuda13.2-py3.11-gcc11-no-ops`.
             variant: cuda-no-ops
@@ -341,6 +342,7 @@ jobs:
               USE_PER_OPERATOR_HEADERS=0
           - os: linux
             cpu_architecture: x86_64
+            python_version: "3.11"
             # CUDA 12.6, for the H100 alone (compute capability 9.0): main builds nothing
             # else against CUDA 12. trunk.yml:
             # `linux-jammy-cuda12.6-py3.11-gcc11-sm90-build-only`.
@@ -359,6 +361,7 @@ jobs:
               LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
           - os: linux
             cpu_architecture: x86_64
+            python_version: "3.11"
             # CUDA with clang 20 in place of gcc. CXX is the compiler itself: for this build
             # main removes the stub that the image has for clang++, which runs it through
             # the compiler cache. pull.yml: `linux-jammy-cuda13.2-cudnn9-py3.11-clang20`.
@@ -378,6 +381,7 @@ jobs:
               LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
           - os: linux
             cpu_architecture: x86_64
+            python_version: "3.11"
             # CUDA for the A100 alone (compute capability 8.0), in the image of the
             # benchmarks: the wheel of main's inductor workflows. trunk.yml:
             # `inductor-build-cuda132`.
@@ -399,6 +403,7 @@ jobs:
             cpu_architecture: x86_64
             # The wheel for Intel's GPUs. pull.yml: `linux-noble-xpu-n-py3.11`.
             accelerator: xpu
+            python_version: "3.11"
             image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-noble-xpu-n-py3-b49920099bc234f0197919581fdcdff8bcb37863
             builder: mt-l-x86iavx512-48-384
             flags: >-
@@ -413,6 +418,7 @@ jobs:
             # main builds it for a pull request and tests nothing against it. pull.yml:
             # `linux-jammy-rocm-py3.11`.
             accelerator: rocm
+            python_version: "3.11"
             variant: multi-gfx
             image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:pytorch-linux-jammy-rocm-n-py3-b49920099bc234f0197919581fdcdff8bcb37863
             builder: mt-l-x86iavx512-48-384
@@ -426,6 +432,7 @@ jobs:
               HIP_CLANG_LAUNCHER=$(command -v sccache)
           - os: linux
             cpu_architecture: aarch64
+            python_version: "3.11"
             # For ARM, with clang, on main's type of builder for it. pull.yml:
             # `linux-jammy-aarch64-py3.11-clang21`.
             variant: clang
@@ -444,3 +451,5 @@ jobs:
     uses: ./.github/workflows/_tci-wheel.yml
     with:
       build: ${{ toJSON(matrix) }}
+    # For the token that HUD asks of a job that reads its queues.
+    secrets: inherit
