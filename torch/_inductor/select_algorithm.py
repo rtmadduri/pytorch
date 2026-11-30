@@ -4120,6 +4120,40 @@ class ExternKernelCaller(ChoiceCaller):
         return f"extern_{self.choice.name}"
 
 
+def prefer_extern_choice(
+    best_choice: ChoiceCaller, timings: dict[ChoiceCaller, float]
+) -> ChoiceCaller:
+    """Applies ``max_autotune_extern_gemm_preference``: keeps the fastest extern
+    choice unless ``best_choice`` beats it by that factor. Timings stay raw."""
+    pref = config.max_autotune_extern_gemm_preference
+    if pref <= 1.0 or isinstance(best_choice, ExternKernelCaller):
+        return best_choice
+    externs = [
+        c
+        for c, t in timings.items()
+        if isinstance(c, ExternKernelCaller) and not math.isinf(t)
+    ]
+    if not externs:
+        return best_choice
+    extern = min(externs, key=timings.__getitem__)
+    if timings[extern] < timings[best_choice] * pref:
+        log.debug(
+            "Extern %s within %.2fx of template %s, keeping the extern",
+            extern.name,
+            pref,
+            best_choice.name,
+        )
+        return extern
+    return best_choice
+
+
+def extern_preference_factor(winner: ChoiceCaller) -> float:
+    """Factor a fused template's timing is scaled by before it is compared with the
+    unfused ``winner``: templates must beat an extern winner by the preference."""
+    pref = config.max_autotune_extern_gemm_preference
+    return pref if pref > 1.0 and isinstance(winner, ExternKernelCaller) else 1.0
+
+
 @functools.cache
 def get_mm_log_filename() -> str | None:
     mm_file_name = os.environ.get("TORCHINDUCTOR_MM_LOGGING_FILE", None)
@@ -4854,6 +4888,7 @@ class AlgorithmSelectorCache(PersistentCache):
                     )
                     best_choice = min(fallback_choices, key=lambda c: timings[c])
 
+        best_choice = prefer_extern_choice(best_choice, timings)
         best_choice = V.choices.override_best_choice(best_choice, timings)
 
         # Test-only: force choosing decomposition (non-fallback) if available

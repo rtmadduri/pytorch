@@ -8109,9 +8109,14 @@ class Scheduler:
 
             ms1, ms2 = float("inf"), float("inf")
             min_choice: ir.ChoiceCaller | None = None
+            # Fused template timings are scaled by this before comparing with ms1.
+            pref = 1.0
             if not get_choice_timings_async:
                 choice_timings = multi_node.choice_timings()
                 min_choice, ms1 = multi_node.get_min_choice()
+                pref = torch._inductor.select_algorithm.extern_preference_factor(
+                    min_choice
+                )
 
                 choice_timings_iter = sorted(
                     choice_timings.items(), key=operator.itemgetter(1)
@@ -8194,7 +8199,7 @@ class Scheduler:
                 if is_triton and not choice_supports_fusion(choice):
                     continue
 
-                if benchmark_template_fusion and unfused_time >= ms1 + ms2:
+                if benchmark_template_fusion and unfused_time * pref >= ms1 + ms2:
                     break
 
                 if template_choices >= config.max_template_fusion_benchmarked_choices:
@@ -8229,7 +8234,7 @@ class Scheduler:
                 return FusionResult.fuse(False)
 
             def benchmark_when_ready() -> bool:
-                nonlocal choice_timings, future_choices, ms1, min_choice, multi_node
+                nonlocal choice_timings, future_choices, ms1, min_choice, multi_node, pref
                 min_ms_fused = float("inf")
                 ms_fused_choice = None
                 new_timings = {}
@@ -8243,6 +8248,9 @@ class Scheduler:
                         )
                     choice_timings = multi_node.choice_timings()
                     min_choice, ms1 = multi_node.get_min_choice()
+                    pref = torch._inductor.select_algorithm.extern_preference_factor(
+                        min_choice
+                    )
 
                     # Some choices can fail to benchmark, inf timing
                     future_choices = [
@@ -8302,7 +8310,7 @@ class Scheduler:
                     else:
                         fusible_choice = (
                             min_choice == choice
-                            or ms2 + ms1 > choice_timings[choice] + ms2_fused
+                            or ms2 + ms1 > (choice_timings[choice] + ms2_fused) * pref
                         )
 
                         is_nvgemm_choice = isinstance(choice, NVUniversalGemmCaller)
@@ -8338,10 +8346,10 @@ class Scheduler:
                                 break
 
                 if benchmark_template_fusion:
-                    log_fusion(min_ms_fused, ms1, ms2)
+                    log_fusion(min_ms_fused * pref, ms1, ms2)
 
                 if (
-                    not benchmark_template_fusion or min_ms_fused < (ms1 + ms2)
+                    not benchmark_template_fusion or min_ms_fused * pref < ms1 + ms2
                 ) and ms_fused_choice is not None:
                     is_nvgemm = isinstance(ms_fused_choice, NVUniversalGemmCaller)
                     if is_nvgemm:
@@ -10650,6 +10658,7 @@ class Scheduler:
             not template_buf.is_multi_outputs_template()
             and low_prec_fp(template_buf.dtype)
             and not prologue_node.can_codegen_in_low_precision()
+            and not config.prologue_fusion_allow_upcast
         ):
             why(
                 "prologue fusion that must be upcast to fp32 not profitable for low precision templates"

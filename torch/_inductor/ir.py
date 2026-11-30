@@ -7082,6 +7082,9 @@ class MultiTemplateBuffer(TritonTemplateBuffer):
     ) -> tuple[ChoiceCaller, float]:
         timings = self.choice_timings(hint_override=hint_override)
         min_choice = min(timings, key=timings.get)  # type: ignore[arg-type]
+        min_choice = torch._inductor.select_algorithm.prefer_extern_choice(
+            min_choice, timings
+        )
         return (min_choice, timings[min_choice])
 
     def finalize_as_triton_callers(
