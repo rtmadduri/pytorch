@@ -40,6 +40,7 @@ from torch._guards import (
     Source,
 )
 from torch._higher_order_ops.invoke_subgraph import NestedCompileRegionOptions
+from torch.amp.autocast_mode import _autocast_state
 from torch.fx.graph_module import GraphModule
 from torch.fx.proxy import Proxy
 from torch.utils import _pytree as pytree
@@ -94,12 +95,14 @@ hc_log = torch._logging.getArtifactLogger(__name__, "hierarchical_compile")
 # Paired with an InvokeSubgraphReuseCondition containing:
 #   - input_checks: (tag, tensor_metadata) per input
 #   - guards: (source, handler, expected, guard) tuples
+#   - autocast_state: autocast enabled flag and dtype per device type
 #   - treespec: pytree structure of the args
 #   - traced_sources: sources accessed during the trace
 #
 # CACHE LOOKUP (is_reusable)
 # ==========================
 # On subsequent calls:
+#   0. Autocast state match -- the traced ops and output dtypes depend on it.
 #   1. Input structure match -- same treespec, tags, tensor metadata.
 #   2. Source replacement -- clone each guard's source with a replacement map
 #      (old: L['self'].layers[0].weight -> new: L['self'].layers[1].weight),
@@ -627,6 +630,7 @@ def build_reuse_condition(
     return InvokeSubgraphReuseCondition(
         input_checks=input_checks,
         guards=guard_tuples,
+        autocast_state=_autocast_state(),
         treespec=fingerprint.treespec,
         traced_sources=traced_sources,
     )
@@ -666,7 +670,7 @@ def is_reusable(
 ) -> bool:
     """Check if a cached subgraph can be reused for the current call.
 
-    Three-phase check:
+    The autocast state must match. Then a three-phase check:
     (1) Verify that intermediates (tensor metadata, symnode types, constant
         values) match the cached input_checks — these are lightweight
         structural comparisons that don't require source resolution.
@@ -676,6 +680,15 @@ def is_reusable(
     (3) Build a source replacement mapping (old sources → new sources) and
         re-evaluate the snapshotted guards under the new sources.
     """
+    autocast_state = _autocast_state()
+    if condition.autocast_state != autocast_state:
+        hc_log.debug(
+            "subgraph_reuse: reuse failed -- autocast state mismatch: cached=%s, current=%s",
+            condition.autocast_state,
+            autocast_state,
+        )
+        return False
+
     # Structural check: treespec must match first.
     if condition.treespec is not None and (
         fingerprint.treespec is None
@@ -998,7 +1011,7 @@ def save_reuse_entry(
         if hash_key is None:
             raise AssertionError("hash_key must not be None when condition is None")
         invoke_subgraph_cache.add_reuse_entry_by_key(
-            fn_code, hash_key, entry, max_reuse_entries
+            fn_code, hash_key, _autocast_state(), entry, max_reuse_entries
         )
 
 
@@ -1046,7 +1059,9 @@ def find_reuse_entry_by_key(
     fn_code = get_fn_code(fn_var)
     if fn_code is None:
         return None
-    return invoke_subgraph_cache.find_reuse_entry_by_key(fn_code, hash_key)
+    return invoke_subgraph_cache.find_reuse_entry_by_key(
+        fn_code, hash_key, _autocast_state()
+    )
 
 
 def stamp_out_subgraph(
@@ -1288,11 +1303,14 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 )
             fn_code = fn_vt.value.forward.__func__.__code__  # type: ignore[attr-defined]
             fn_name = fn_vt.value.forward.__name__  # type: ignore[attr-defined]
+        autocast_state = _autocast_state()
         # pyrefly: ignore [implicit-any]
         previously_installed_submodules = []
         if invoke_subgraph_cache:
             previously_installed_submodules = (
-                invoke_subgraph_cache.get_dynamo_installed_submodules(fn_code)
+                invoke_subgraph_cache.get_dynamo_installed_submodules(
+                    fn_code, autocast_state
+                )
             )
             current_mod = body_gmod
             # NB - reverse is more likely to cause a hit sooner because first
@@ -1327,7 +1345,9 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
             len(previously_installed_submodules) + 1,
         )
         if invoke_subgraph_cache:
-            invoke_subgraph_cache.add_dynamo_installed_submodule(fn_code, body_name)
+            invoke_subgraph_cache.add_dynamo_installed_submodule(
+                fn_code, autocast_state, body_name
+            )
 
         return body_name
 

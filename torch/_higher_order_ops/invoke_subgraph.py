@@ -33,6 +33,7 @@ from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._ops import HigherOrderOperator
 from torch._subclasses.functional_tensor import disable_functional_mode
+from torch.amp.autocast_mode import _autocast_state
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
@@ -1327,11 +1328,17 @@ def _(subgraph, identifier, *operands):
 
 @invoke_subgraph.py_impl(ProxyTorchDispatchMode)
 def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
-    # Check if we have already traced the subgraph.
+    # Check if we have already traced the subgraph. Below pre-dispatch, the
+    # traced graph holds the casts of the active autocast, so it is only reused
+    # under the same autocast state. Non-strict export can give calls under
+    # different states one identifier, since it traces each call on its own.
+    autocast_state = None if proxy_mode.pre_dispatch else _autocast_state()
     graph = None
     invoke_subgraph_cache = get_invoke_subgraph_cache()
     if invoke_subgraph_cache:
-        graph = invoke_subgraph_cache.get_proxy_dispatch_entry(identifier)
+        graph = invoke_subgraph_cache.get_proxy_dispatch_entry(
+            identifier, autocast_state
+        )
 
     if graph is None:
         from torch._dynamo.utils import dynamo_timed
@@ -1376,7 +1383,9 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
                 f"expected proxy_mode.tracer to be torch.fx.Tracer, got {type(proxy_mode.tracer)}"
             )
         if invoke_subgraph_cache:
-            invoke_subgraph_cache.add_proxy_dispatch_entry(identifier, graph)
+            invoke_subgraph_cache.add_proxy_dispatch_entry(
+                identifier, autocast_state, graph
+            )
 
     node_args = (graph, identifier, *operands)
 
@@ -1444,7 +1453,11 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
         if call_id is not None:
             node.meta["custom"]["call_id"] = call_id
 
-    example_out = invoke_subgraph(graph, identifier, *operands)
+    # Unlike a pre-dispatch graph, a graph traced below autocast already holds
+    # the casts of the active autocast, so running it under that autocast
+    # would cast again.
+    with nullcontext() if proxy_mode.pre_dispatch else torch._C._DisableAutocast():
+        example_out = invoke_subgraph(graph, identifier, *operands)
     return track_tensor_tree(
         example_out, out_proxy, constant=None, tracer=proxy_mode.tracer
     )
